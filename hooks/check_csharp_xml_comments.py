@@ -153,15 +153,23 @@ def check_csharp_xml_comments(filename: str) -> int:
                     scan_block_comment = True
                     continue
 
-                clean = _strip_strings(_strip_line_comment(scan_line))
+                # Ignore completed block comments as well as strings and line
+                # comments before looking for the end of a declaration.
+                clean = _strip_line_comment(
+                    re.sub(r'/\*.*?\*/', '', _strip_strings(scan_line))
+                )
                 depth += clean.count('{') - clean.count('}')
                 if depth > 0:
                     body_start = k + 1
                     break
+                if '{' in clean or clean.rstrip().endswith(';'):
+                    # The body opened and closed on this line, or the interface
+                    # has a semicolon body. Do not scan the next type.
+                    break
 
             if body_start == -1:
-                # No opening brace found (e.g. partial / abstract declaration
-                # split across files) – skip gracefully.
+                # No multi-line body to walk (e.g. a closed one-line body
+                # or a semicolon body) – skip gracefully.
                 i += 1
                 continue
 

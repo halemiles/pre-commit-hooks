@@ -93,6 +93,57 @@ class TestCheckCsharpXmlComments:
         filename = write_file(tmp_path, 'IEmpty.cs', content)
         assert check_csharp_xml_comments(filename) == 0
 
+    @pytest.mark.parametrize('marker', [
+        'public interface IMarker { }',
+        'public interface IMarker;',
+        'public interface IMarker { };',
+        'public interface IMarker<T> where T : class { }',
+        'public interface IMarker<T>\n    where T : class;',
+    ])
+    def test_empty_interface_does_not_scan_next_class(self, tmp_path, capsys, marker):
+        filename = write_file(tmp_path, 'Types.cs', (
+            '/// <summary>Marker.</summary>\n'
+            + marker + '\n'
+            'public class Other\n'
+            '{\n'
+            '    public void Undocumented() { }\n'
+            '}\n'
+        ))
+        assert main([filename]) == 0
+        assert capsys.readouterr().out == ''
+
+    def test_empty_interface_keeps_following_real_interface_checks(self, tmp_path, capsys):
+        filename = write_file(tmp_path, 'Types.cs', (
+            'public interface IMarker { }\n'
+            'public class Other\n'
+            '{\n'
+            '    public void Undocumented() { }\n'
+            '}\n'
+            'public interface IActual\n'
+            '{\n'
+            '    void NeedsDoc();\n'
+            '}\n'
+        ))
+        assert main([filename]) == 1
+        out = capsys.readouterr().out
+        assert 'Undocumented' not in out
+        assert out == f'{filename}:8: Missing XML documentation comment for interface member: void NeedsDoc();\n'
+
+    @pytest.mark.parametrize('header', [
+        'public interface IFoo // ; { }',
+        'public interface IFoo /* ; { } */',
+        '[Description("{ }; /* */ //")] public interface IFoo',
+        'public interface IFoo<T>\n    where T : class',
+    ])
+    def test_interface_header_does_not_end_in_comment_or_constraint(self, tmp_path, header):
+        filename = write_file(tmp_path, 'IFoo.cs', (
+            header + '\n'
+            '{\n'
+            '    void NeedsDoc();\n'
+            '}\n'
+        ))
+        assert main([filename]) == 1
+
     def test_no_interface_in_file_ok(self, tmp_path):
         content = (
             'public class Foo\n'
