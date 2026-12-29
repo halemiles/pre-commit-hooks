@@ -1,125 +1,102 @@
-"""Fix YAML comment spacing to satisfy yamllint's 'comments' rule.
+"""Fix the spacing of genuine YAML comments without changing data.
 
-Two classes of issues are corrected:
-
-1. **Missing space after '#'** – ``#comment`` → ``# comment``
-   (yamllint: *comments* rule, ``min-spaces-after: 1``)
-
-2. **Insufficient space before an inline comment** – ``value #comment`` or
-   ``value # comment`` → ``value  # comment``
-   (yamllint: *comments* rule, ``min-spaces-from-content: 2``)
-
-Lines where '#' appears inside a single- or double-quoted string are left
-unchanged.  Shebang lines (``#!``) and YAML directives (``%``) are also
-preserved.
+Token spans from the YAML scanner protect scalars (including multiline and
+block scalars), tags and other source content. Only comments in the gaps are
+eligible for formatting. An event-stream check prevents a rewrite if the
+parser would interpret the resulting document differently.
 """
 from __future__ import annotations
 
 import argparse
-import re
 import sys
 from typing import Sequence
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+import yaml
 
-# Matches a '#' that starts a comment on an otherwise blank line (possibly
-# with leading whitespace).
-_PURE_COMMENT_RE = re.compile(r'^(\s*)(#)((?!\s|#|!).*)?$')
-
-# Matches content followed by a '#' that introduces an inline comment.
-# Group 1 = everything before the comment (non-empty, ends with non-space
-# after stripping trailing space used as separator).
-# Group 2 = spaces between content and '#' (may be 0-1, indicating too few)
-# Group 3 = the '#' and everything after it
-_INLINE_COMMENT_RE = re.compile(r'^(.+\S)(\s{0,1})(#.*)$')
+if __package__:
+    from ._yaml import event_signature
+else:  # Preserve direct script invocation.
+    from _yaml import event_signature
 
 
 def _fix_comment_body(comment: str) -> str:
-    """Ensure *comment* (starting with '#') has a space after the '#'.
-
-    Preserves ``##``, ``#!``, and already-correct comments.
-    """
-    if len(comment) < 2:
-        # bare '#' – nothing to do
-        return comment
-    if comment[1] in (' ', '#', '!'):
-        # already has a space, is a ## marker, or is a shebang-style token
+    """Ensure a space after '#', preserving bare hashes, ## and #!."""
+    if len(comment) < 2 or comment[1] in (' ', '#', '!'):
         return comment
     return '# ' + comment[1:]
 
 
-def _line_has_unquoted_hash(line: str) -> bool:
-    """Return True if *line* contains a '#' outside of any quoted string."""
-    in_single = False
-    in_double = False
-    for ch in line:
-        if ch == "'" and not in_double:
-            in_single = not in_single
-        elif ch == '"' and not in_single:
-            in_double = not in_double
-        elif ch == '#' and not in_single and not in_double:
-            return True
-    return False
+def _fix_text(text: str) -> str:
+    """Fix comment spacing in one complete YAML stream, or leave it alone."""
+    try:
+        original = event_signature(text)
+        spans = [
+            (token.start_mark.index, token.end_mark.index)
+            for token in yaml.scan(text, Loader=yaml.SafeLoader)
+            if token.start_mark.index < token.end_mark.index
+        ]
+    except yaml.YAMLError:
+        return text
+
+    lines = []
+    token_index = 0
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip('\r\n\x85\u2028\u2029')
+        ending = line[len(body):]
+        fixed = body
+        if not body.startswith(('#!', '%')):
+            for index, char in enumerate(body):
+                if char != '#':
+                    continue
+                absolute = offset + index
+                while token_index < len(spans) and spans[token_index][1] <= absolute:
+                    token_index += 1
+                if (
+                    token_index < len(spans)
+                    and spans[token_index][0] <= absolute < spans[token_index][1]
+                ):
+                    continue
+                if index and body[index - 1] not in (' ', '\t', '\ufeff'):
+                    continue
+                prefix = body[:index]
+                content = prefix.rstrip(' \t')
+                # Only a comment outside token spans is eligible. Do not alter
+                # indentation when this is a comment-only line.
+                if content.strip(' \t\ufeff') and len(prefix) - len(content) < 2:
+                    prefix = content + '  '
+                fixed = prefix + _fix_comment_body(body[index:])
+                break
+        lines.append(fixed + ending)
+        offset += len(line)
+
+    candidate = ''.join(lines)
+    if candidate == text:
+        return text
+    try:
+        if event_signature(candidate) == original:
+            return candidate
+    except yaml.YAMLError:
+        pass
+    return text
 
 
 def fix_line(line: str) -> str:
-    """Return *line* with comment spacing corrected (trailing newline preserved)."""
-    # Preserve the original line ending
-    eol = '\n' if line.endswith('\n') else ''
-    stripped = line.rstrip('\n')
-
-    # Skip shebang, YAML directives, and lines without any '#'
-    if stripped.startswith('#!') or stripped.startswith('%') or '#' not in stripped:
-        return line
-
-    # ------------------------------------------------------------------ #
-    # Pure comment lines  (optional whitespace, then '#', then text)      #
-    # ------------------------------------------------------------------ #
-    pure_match = _PURE_COMMENT_RE.match(stripped)
-    if pure_match:
-        indent = pure_match.group(1)
-        body = pure_match.group(2) + (pure_match.group(3) or '')
-        fixed_body = _fix_comment_body(body)
-        return f'{indent}{fixed_body}{eol}'
-
-    # ------------------------------------------------------------------ #
-    # Inline comment                                                       #
-    # ------------------------------------------------------------------ #
-    # Only attempt to fix if the '#' is outside any quoted string
-    if not _line_has_unquoted_hash(stripped):
-        return line
-
-    inline_match = _INLINE_COMMENT_RE.match(stripped)
-    if inline_match:
-        content = inline_match.group(1)
-        spaces = inline_match.group(2)
-        comment = inline_match.group(3)
-
-        fixed_comment = _fix_comment_body(comment)
-        # Ensure at least two spaces separate content from the comment
-        separator = spaces if len(spaces) >= 2 else '  '
-        return f'{content}{separator}{fixed_comment}{eol}'
-
-    return line
+    """Fix a standalone YAML line; files are scanned as complete streams."""
+    return _fix_text(line)
 
 
 def fix_yaml_comment_spacing(filename: str) -> int:
-    """Fix comment spacing in *filename*.
+    """Fix spacing in filename, returning 1 when changed and 0 otherwise."""
+    with open(filename, encoding='utf-8', newline='') as fh:
+        original = fh.read()
 
-    Returns 1 if the file was changed, 0 otherwise.
-    """
-    with open(filename, encoding='utf-8') as fh:
-        original_lines = fh.readlines()
-
-    fixed_lines = [fix_line(line) for line in original_lines]
-
-    if fixed_lines == original_lines:
+    fixed = _fix_text(original)
+    if fixed == original:
         return 0
 
-    with open(filename, 'w', encoding='utf-8') as fh:
-        fh.writelines(fixed_lines)
+    with open(filename, 'w', encoding='utf-8', newline='') as fh:
+        fh.write(fixed)
 
     print(f'Fixed comment spacing in: {filename}')
     return 1
