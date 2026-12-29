@@ -1,5 +1,6 @@
 """Tests for fix_yaml_comment_spacing hook."""
 import pytest
+import yaml
 
 from hooks.fix_yaml_comment_spacing import fix_line, fix_yaml_comment_spacing, main
 
@@ -51,7 +52,7 @@ class TestFixLine:
         assert fix_line('key: value   # comment\n') == 'key: value   # comment\n'
 
     def test_inline_with_no_space_before_hash(self):
-        assert fix_line('key: value#comment\n') == 'key: value  # comment\n'
+        assert fix_line('key: value#comment\n') == 'key: value#comment\n'
 
     def test_inline_also_fixes_body_spacing(self):
         # Only 1 space before '#' AND missing space after '#'
@@ -83,6 +84,67 @@ class TestFixLine:
 
 
 class TestFixYamlCommentSpacing:
+    def test_yaml_syntax_and_data_are_preserved(self, tmp_path):
+        content = (
+            '#heading\n'
+            '---\n'
+            'url: http://example.test/page#anchor #url comment\n'
+            'shell: |\n'
+            '  echo ${#name}\n'
+            '  #block contents\n'
+            'folded: >-\n'
+            '  prose #not a comment\n'
+            'single: \'first\n'
+            '  #inside quote\n'
+            '  last\' #after single\n'
+            'double: "first\n'
+            '  #inside quote\n'
+            '  last" #after double\n'
+            'escaped: "a \\" #inside quote" #after escaped\n'
+            'doubled: \'a \'\' #inside quote\' #after doubled\n'
+            'base: &items [one, "two #value"] #base\n'
+            'alias: *items #alias\n'
+            'plain: keep#value\n'
+            '## heading\n'
+            '...\n'
+            '--- #second\n'
+            'key: value #tail\n'
+        )
+        expected = (
+            content.replace('#heading', '# heading')
+            .replace(' #url comment', '  # url comment')
+            .replace(' #after single', '  # after single')
+            .replace(' #after double', '  # after double')
+            .replace(' #after escaped', '  # after escaped')
+            .replace(' #after doubled', '  # after doubled')
+            .replace(' #base', '  # base')
+            .replace(' #alias', '  # alias')
+            .replace(' #second', '  # second')
+            .replace(' #tail', '  # tail')
+        )
+        filename = write_file(tmp_path, 'test.yaml', content)
+        before = list(yaml.safe_load_all(content))
+        assert fix_yaml_comment_spacing(filename) == 1
+        actual = (tmp_path / 'test.yaml').read_text(encoding='utf-8')
+        assert actual == expected
+        after = list(yaml.safe_load_all(actual))
+        assert after == before
+        assert after[0]['alias'] is after[0]['base']
+        assert fix_yaml_comment_spacing(filename) == 0
+
+    def test_invalid_yaml_is_not_rewritten(self, tmp_path):
+        content = '#heading\nkey: [unclosed #comment\n'
+        filename = write_file(tmp_path, 'test.yaml', content)
+        assert fix_yaml_comment_spacing(filename) == 0
+        assert (tmp_path / 'test.yaml').read_text(encoding='utf-8') == content
+
+    def test_crlf_and_bom_preserved(self, tmp_path):
+        content = b'\xef\xbb\xbf---\r\nkey: value #comment\r\n'
+        path = tmp_path / 'test.yaml'
+        path.write_bytes(content)
+        assert fix_yaml_comment_spacing(str(path)) == 1
+        assert path.read_bytes() == content.replace(b' #comment', b'  # comment')
+
     def test_file_with_no_issues_unchanged(self, tmp_path):
         content = '---\n# good comment\nkey: value  # also good\n'
         filename = write_file(tmp_path, 'test.yaml', content)
